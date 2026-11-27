@@ -1,0 +1,53 @@
+Example 1 — Repeated Status Checks & String Concatenation
+
+public class NotificationBuilder {
+    public String buildSummary(List> events) {
+        String out = "";
+        for (int i = 0; i < events.size(); i++) {
+            Map<String, Object> e = events.get(i);
+            if (e != null && e.get("type") != null && e.get("message") != null) {
+                String t = e.get("type").toString();
+                if (t.equals("EMAIL") || t.equals("SMS")) {
+                    out = out + "[" + t + "] " + e.get("message").toString().trim() + "\n";
+                }
+            }
+        }
+        return out;
+    }
+}
+
+
+Example 2 — Deeply Nested Refund Eligibility
+
+public class RefundChecker {
+    public boolean canRefund(Order order, User user, int daysSinceDelivery) {
+        if (order != null) {
+            if (!"CANCELLED".equals(order.getStatus())) {
+                if (daysSinceDelivery <= 14) {
+                    if (user != null && user.isActive()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
+
+
+Example 3 — Duplicate Tax & Rounding Logic
+
+public class CartTotals {
+    public double subtotalWithTax(List<Double> prices, boolean isTaxExempt) {
+        double sum = 0.0;
+        for (Double p : prices) {
+            if (p != null && p > 0) {
+                sum += p;
+            }
+        }
+        if (!isTaxExempt) {
+            sum = sum + (sum * 0.12);
+        }
+        return Math.round(sum * 100.0) / 100.0;
+    }
+}

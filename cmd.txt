@@ -1,0 +1,28 @@
+# 1. Pull the local model in Ollama (if not already pulled)
+ollama pull qwen2.5-coder:14b
+
+# DEFAULT_MODEL = "qwen2.5-coder:14b"
+DEFAULT_MODEL = "qwen2.5-coder:7b"
+
+# 2. Create a virtual environment and install dependencies
+python -m venv .venv
+source .venv/bin/activate        # On Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+# 3. Run the Gradio POC
+python app.py
+
+
+
+setx OLLAMA_MAX_LOADED_MODELS 1
+setx OLLAMA_KEEP_ALIVE 5m
+
+echo %OLLAMA_MAX_LOADED_MODELS%
+echo %OLLAMA_KEEP_ALIVE%
+
+reg delete "HKCU\Environment" /F /V OLLAMA_MAX_LOADED_MODELS
+reg delete "HKCU\Environment" /F /V OLLAMA_KEEP_ALIVE
+
+
+
+curl.exe -s http://localhost:11434/api/chat -d "{\"model\":\"qwen2.5-coder:7b\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK\"}],\"stream\":false}"

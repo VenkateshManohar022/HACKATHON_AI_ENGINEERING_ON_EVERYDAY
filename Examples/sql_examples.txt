@@ -1,0 +1,51 @@
+1)
+
+-- Schema:
+CREATE TABLE products (
+    product_id BIGSERIAL PRIMARY KEY,
+    sku VARCHAR(64) NOT NULL,
+    category VARCHAR(50) NOT NULL,
+    active BOOLEAN NOT NULL
+);
+
+CREATE TABLE order_items (
+    item_id BIGSERIAL PRIMARY KEY,
+    order_id BIGINT NOT NULL,
+    product_id BIGINT NOT NULL,
+    quantity INT NOT NULL
+);
+
+-- Question:
+-- List all active products in the 'ELECTRONICS' category that have zero rows in order_items.
+
+
+2)
+
+-- Schema:
+CREATE TABLE subscriptions (
+    sub_id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    plan_tier VARCHAR(20) NOT NULL, -- 'FREE', 'PRO', 'ENTERPRISE'
+    amount_paid NUMERIC(10, 2) NOT NULL,
+    created_at TIMESTAMP NOT NULL
+);
+
+-- Question:
+-- Return each month (truncated to month) and plan_tier for 2026 with total paid revenue
+-- and distinct user count, ordered by month and revenue descending.
+
+
+3) 
+
+-- Schema:
+CREATE TABLE users (
+    user_id BIGSERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    is_verified BOOLEAN NOT NULL
+);
+
+-- Question:
+-- Find all email addresses that appear more than once (case-insensitive), along with the
+-- duplicate count and the earliest created_at timestamp.
+

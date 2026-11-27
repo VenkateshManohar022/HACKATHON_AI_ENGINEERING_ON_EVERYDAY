@@ -1,0 +1,59 @@
+
+1) Understand Legacy Java:
+
+Example 1 — Thread-Unsafe Singleton & Date Format
+
+public class SessionTokenManager {
+    private static SessionTokenManager instance;
+    private static SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+    private Map<String, String> activeTokens = new HashMap<>();
+
+    public static SessionTokenManager getInstance() {
+        if (instance == null) {
+            instance = new SessionTokenManager();
+        }
+        return instance;
+    }
+
+    public String createToken(String userId) {
+        String stamp = sdf.format(new Date());
+        String token = userId + "_" + stamp + "_" + System.nanoTime();
+        activeTokens.put(userId, token);
+        return token;
+    }
+}
+
+2) Example 2 — File Stream Leak & Partial Retry
+
+public class InvoiceExporter {
+    public void exportCsv(List<Invoice> invoices, String path) throws Exception {
+        FileWriter writer = new FileWriter(path);
+        for (Invoice inv : invoices) {
+            writer.write(inv.getId() + "," + inv.getTotal() + "\n");
+            if (inv.getTotal() < 0) {
+                throw new IllegalStateException("Negative invoice: " + inv.getId());
+            }
+        }
+        writer.close();
+    }
+}
+
+
+Example 3 — Nested Loop & Unbounded List
+
+public class OrderMatcher {
+    private List<String> processedIds = new ArrayList<>();
+
+    public List<String> matchOrders(List<Order> orders, List<Payment> payments) {
+        List<String> matched = new ArrayList<>();
+        for (Order o : orders) {
+            for (Payment p : payments) {
+                if (o.getOrderId().equals(p.getOrderId()) && o.getAmount().equals(p.getAmount())) {
+                    matched.add(o.getOrderId());
+                    processedIds.add(o.getOrderId());
+                }
+            }
+        }
+        return matched;
+    }
+}

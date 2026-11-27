@@ -1,0 +1,50 @@
+Example 1 — Tiered Shipping Fee Calculator
+
+public class ShippingFeeService {
+    public double calculateFee(double weightKg, String zone, boolean express) {
+        if (weightKg <= 0) {
+            throw new IllegalArgumentException("Weight must be positive");
+        }
+        double base = "METRO".equalsIgnoreCase(zone) ? 50.0 : 90.0;
+        double weightCharge = Math.max(0.0, weightKg - 1.0) * 15.0;
+        double total = base + weightCharge;
+        if (express) {
+            total *= 1.5;
+        }
+        return Math.round(total * 100.0) / 100.0;
+    }
+}
+
+Example 2 — Password Policy Validator
+
+public class PasswordValidator {
+    public boolean isValid(String password) {
+        if (password == null || password.length() < 8) {
+            return false;
+        }
+        boolean hasDigit = false;
+        boolean hasUpper = false;
+        for (char c : password.toCharArray()) {
+            if (Character.isDigit(c)) hasDigit = true;
+            if (Character.isUpperCase(c)) hasUpper = true;
+        }
+        return hasDigit && hasUpper;
+    }
+}
+
+
+Example 3 — Pagination Slice Helper
+
+public class PageSliceHelper {
+    public <T> List<T> slice(List<T> items, int page, int size) {
+        if (items == null || items.isEmpty() || size <= 0 || page < 0) {
+            return List.of();
+        }
+        int fromIndex = page * size;
+        if (fromIndex >= items.size()) {
+            return List.of();
+        }
+        int toIndex = Math.min(fromIndex + size, items.size());
+        return items.subList(fromIndex, toIndex);
+    }
+}

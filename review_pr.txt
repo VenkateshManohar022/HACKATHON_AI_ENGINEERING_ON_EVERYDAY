@@ -1,0 +1,41 @@
+Example 1 — Hardcoded Secret & Unbounded Query
+
+diff --git a/src/main/java/com/app/billing/BillingClient.java b/src/main/java/com/app/billing/BillingClient.java
+--- a/src/main/java/com/app/billing/BillingClient.java
++++ b/src/main/java/com/app/billing/BillingClient.java
+@@ -12,6 +12,12 @@ public class BillingClient {
++    private static final String API_KEY = "sk_live_998877665544332211";
++
++    public List<Bill> getAllBills() {
++        return jdbcTemplate.query("SELECT * FROM bills", new BillRowMapper());
++    }
+ }
+
+ Example 2 — Swallowed Exception & Mutable Public Field
+ diff --git a/src/main/java/com/app/jobs/SyncJob.java b/src/main/java/com/app/jobs/SyncJob.java
+--- a/src/main/java/com/app/jobs/SyncJob.java
++++ b/src/main/java/com/app/jobs/SyncJob.java
+@@ -8,7 +8,11 @@ public class SyncJob {
++    public static List<String> lastErrors = new ArrayList<>();
++
+     public void runSync() {
+         try {
+             remoteService.sync();
+         } catch (Exception e) {
+-            throw e;
++            lastErrors.add(e.getMessage());
+         }
+     }
+ }
+
+ Example 3 — Path Traversal Risk on Download
+
+ diff --git a/src/main/java/com/app/files/ReportController.java b/src/main/java/com/app/files/ReportController.java
+--- a/src/main/java/com/app/files/ReportController.java
++++ b/src/main/java/com/app/files/ReportController.java
+@@ -19,6 +19,10 @@ public class ReportController {
++    @GetMapping("/reports/download")
++    public byte[] download(@RequestParam String fileName) throws IOException {
++        return Files.readAllBytes(Path.of("/var/app/reports/" + fileName));
++    }
+ }
