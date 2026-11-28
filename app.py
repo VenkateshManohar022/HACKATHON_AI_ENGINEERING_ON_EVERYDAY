@@ -33,6 +33,10 @@ WORKFLOW_ROLES = {
     "Refactor": "You are a clean-code Java specialist refactoring Java code without changing external behavior.",
     "Review PRs": "You are a strict principal engineer reviewing a pull request diff.",
     "Write SQL": "You are a senior database engineer writing accurate PostgreSQL/ANSI SQL queries.",
+    "Explain Other Languages": (
+            "You are a senior polyglot software architect analyzing and explaining code written in "
+            "Python, C#, JavaScript/TypeScript, Go, C++, React, Angular, or any other programming language."
+    ),
 }
 
 DEFAULT_WORKFLOW_FORMATS = {
@@ -63,6 +67,13 @@ DEFAULT_WORKFLOW_FORMATS = {
         "1. The SQL query\n"
         "2. Brief explanation of joins/aggregations\n"
         "3. Recommended indexes for production performance."
+    ),
+    "Explain Other Languages": (
+        "Identify the programming language first, then output:\n"
+        "1. High-level business purpose (2-3 sentences)\n"
+        "2. Step-by-step execution flow\n"
+        "3. External dependencies & side effects (DB, network, state mutation)\n"
+        "4. Language-specific pitfalls, concurrency/memory risks, or edge-case bugs."
     ),
 }
 
@@ -159,6 +170,23 @@ CREATE TABLE customers (
 -- Question:
 -- Find the top 5 customers in the 'SOUTH' region by total COMPLETED order spend in the last 90 days,
 -- showing customer_id, full_name, completed_order_count, and total_spend.""",
+    "Explain Other Languages": """# Sample Python snippet (you can also paste C#, JS/TS, Go, C++, etc.)
+def process_claim(claim_id: str, amount: float, tier: str, cache: dict = {}, repo=None, audit=None) -> float:
+    if claim_id in cache:
+        return cache[claim_id]
+    claim = repo.find_by_id(claim_id)
+    if claim is None:
+        raise ValueError("Missing claim")
+    rate = 0.9 if tier == "GOLD" else (0.75 if tier == "SILVER" else 0.5)
+    if claim.is_emergency and amount > 10000:
+        rate += 0.05
+    payout = max(0.0, amount * rate - claim.deductible)
+    claim.status = "APPROVED"
+    claim.final_payout = payout
+    repo.save(claim)
+    audit.log_async(claim_id, payout)
+    cache[claim_id] = payout
+    return payout""",
 }
 
 
@@ -506,7 +534,7 @@ def execute_workflow(
 
     if not cleaned_input and not follow_up:
         yield (
-            "⚠️ **Input Required:** Please paste Java code, a PR diff, or a SQL schema and question before running.",
+            "⚠️ **Input Required:** Please paste code, a PR diff, or a SQL schema and question before running.",
             "⚠️ **Waiting for Input**",
             current_history_md,
         )
@@ -708,7 +736,8 @@ with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
     gr.Markdown("## AI in Everyday Engineering — Local POC (Ollama + Gradio + ChromaDB RAG)")
     gr.Markdown(
         "Select a workflow below to test **Legacy Java comprehension**, **JUnit 5 test generation**, "
-        "**Java refactoring**, **PR code review**, or **SQL query generation** with ChromaDB retrieval memory."
+        "**Java refactoring**, **PR code review**, **SQL query generation**, or **explaining code in other languages** "
+        "with ChromaDB retrieval memory."
     )
 
     with gr.Row():
@@ -730,7 +759,7 @@ with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
             with gr.Row():
                 with gr.Column(scale=1):
                     code_input = gr.Code(
-                        label="Input (Java Code / PR Diff / SQL Schema + Question)",
+                        label="Input (Code / PR Diff / SQL Schema + Question)",
                         value=SAMPLE_INPUTS["Understand Legacy Java"],
                         lines=16,
                     )

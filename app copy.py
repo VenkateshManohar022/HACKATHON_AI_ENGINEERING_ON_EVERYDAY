@@ -162,22 +162,60 @@ CREATE TABLE customers (
 }
 
 
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 ** 2:
+        return f"{num_bytes / 1024:.2f} KB"
+    return f"{num_bytes / (1024 ** 2):.2f} MB"
+
+
 def format_history_markdown(limit: int = 8) -> str:
-    """Render stored ChromaDB interactions so prior UI output stays visible."""
+    """Render ChromaDB storage summary table and recent stored turns."""
+    stats = _RAG_STORE.get_storage_stats()
+    total_turns = stats["total_turns"]
+    total_chars = stats["total_chars"]
+    text_size = _format_bytes(stats["text_bytes"])
+    disk_size = _format_bytes(stats["disk_bytes"])
+    wf_counts = stats["workflow_counts"]
+
+    wf_breakdown = (
+        ", ".join(f"{wf}: **{cnt}**" for wf, cnt in sorted(wf_counts.items()))
+        if wf_counts
+        else "None"
+    )
+
+    summary_table = (
+        "### ChromaDB RAG Memory Summary\n\n"
+        "| Metric | Value |\n"
+        "| :--- | :--- |\n"
+        f"| **Total Stored Turns** | `{total_turns}` |\n"
+        f"| **Stored Text Size** | `{text_size}` (`{total_chars:,}` chars) |\n"
+        f"| **ChromaDB Disk Footprint** | `{disk_size}` |\n"
+        f"| **Turns by Workflow** | {wf_breakdown} |\n"
+        f"| **Storage Directory** | `{stats['persist_dir']}` |\n"
+    )
+
     turns = _RAG_STORE.list_recent_turns(limit=limit)
     if not turns:
         return (
+            f"{summary_table}\n"
             "*No saved RAG interactions yet. Completed runs are stored in ChromaDB "
-            "and kept until you click **Clear RAG Memory**.*"
+            "and kept until you click **Clear RAG Memory** below.*"
         )
 
-    blocks: list[str] = []
+    blocks: list[str] = [summary_table, "### Stored Turn History"]
     for idx, turn in enumerate(turns, start=1):
         wf = turn.get("workflow", "Workflow")
         ts = turn.get("timestamp", "")
         doc = turn.get("document", "")
-        blocks.append(f"### Turn {idx} · `{wf}` ({ts})\n```text\n{doc}\n```")
+        blocks.append(f"#### Turn {idx} · `{wf}` ({ts})\n```text\n{doc}\n```")
     return "\n\n".join(blocks)
+
+
+def refresh_rag_memory_handler():
+    """Refresh the RAG summary table and stored turn history."""
+    return format_history_markdown(), "🔄 **Refreshed** ChromaDB RAG summary and turn history."
 
 
 def clear_rag_memory_handler():
@@ -601,7 +639,7 @@ def execute_workflow(
                 completion_footer = (
                     f"\n\n---\n✅ **Response Complete** — Finish reason: `{done_reason}` | "
                     f"`{token_count}` tokens in `{elapsed_sec:.2f}s` (`{tokens_per_sec:.1f} tok/s`) | "
-                    f"ChromaDB turns: `{_RAG_STORE.count()}`."
+                    f"ChromaDB turns: `{_RAG_STORE.count()}` (see **RAG Memory & Turn Info** tab)."
                 )
                 metrics_summary = (
                     f"✅ **DONE ({done_reason})** | Model: `{target_model}` (Pinned in RAM) | "
@@ -678,54 +716,70 @@ with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
         temp_control = gr.Slider(0.0, 1.0, value=0.1, step=0.05, label="Temperature", scale=1)
         ctx_control = gr.Slider(1024, 4096, value=2048, step=512, label="Context Window (num_ctx)", scale=1)
         status_btn = gr.Button("Check Ollama Status", scale=1)
-        clear_rag_btn = gr.Button("Clear RAG Memory", variant="secondary", scale=1)
 
     status_banner = gr.Markdown(value=inspect_ollama_status(DEFAULT_MODEL))
 
-    workflow_selector = gr.Radio(
-        choices=list(WORKFLOW_ROLES.keys()),
-        value="Understand Legacy Java",
-        label="Engineering Workflow",
-    )
-
-    with gr.Row():
-        with gr.Column(scale=1):
-            code_input = gr.Code(
-                label="Input (Java Code / PR Diff / SQL Schema + Question)",
-                value=SAMPLE_INPUTS["Understand Legacy Java"],
-                lines=16,
+    with gr.Tabs():
+        with gr.Tab("Engineering Assistant"):
+            workflow_selector = gr.Radio(
+                choices=list(WORKFLOW_ROLES.keys()),
+                value="Understand Legacy Java",
+                label="Engineering Workflow",
             )
-            focus_input = gr.Textbox(
-                label="Optional Focus / Constraints",
-                placeholder="e.g., Highlight concurrency bugs, or respond in 1 line...",
-                lines=2,
-            )
-            with gr.Row():
-                reset_btn = gr.Button("Reset Sample Input")
-                run_btn = gr.Button("Run AI Assistant", variant="primary")
-                stop_btn = gr.Button("Stop Generating", variant="stop")
 
             with gr.Row():
-                join_input = gr.Textbox(
-                    label="Join In / Follow-Up Instruction",
-                    placeholder="Type a follow-up or steer the answer, then click Join In & Run...",
-                    lines=1,
-                    scale=3,
-                )
-                join_btn = gr.Button("Join In & Run", variant="secondary", scale=1)
+                with gr.Column(scale=1):
+                    code_input = gr.Code(
+                        label="Input (Java Code / PR Diff / SQL Schema + Question)",
+                        value=SAMPLE_INPUTS["Understand Legacy Java"],
+                        lines=16,
+                    )
+                    focus_input = gr.Textbox(
+                        label="Optional Focus / Constraints",
+                        placeholder="e.g., Highlight concurrency bugs, or respond in 1 line...",
+                        lines=2,
+                    )
+                    with gr.Row():
+                        reset_btn = gr.Button("Reset Sample Input")
+                        run_btn = gr.Button("Run AI Assistant", variant="primary")
+                        stop_btn = gr.Button("Stop Generating", variant="stop")
 
-        with gr.Column(scale=1):
-            progress_banner = gr.Markdown(value="Ready — click Check Ollama Status or Run AI Assistant.")
-            result_box = gr.Markdown(
-                value="Select a workflow, review or edit the sample input, and click **Run AI Assistant**."
+                    with gr.Row():
+                        join_input = gr.Textbox(
+                            label="Join In / Follow-Up Instruction",
+                            placeholder="Type a follow-up or steer the answer, then click Join In & Run...",
+                            lines=1,
+                            scale=3,
+                        )
+                        join_btn = gr.Button("Join In & Run", variant="secondary", scale=1)
+
+                with gr.Column(scale=1):
+                    progress_banner = gr.Markdown(
+                        value="Ready — click Check Ollama Status or Run AI Assistant."
+                    )
+                    result_box = gr.Markdown(
+                        value="Select a workflow, review or edit the sample input, and click **Run AI Assistant**."
+                    )
+
+        with gr.Tab("RAG Memory & Turn Info"):
+            rag_status_banner = gr.Markdown(
+                value="ChromaDB persists completed interactions across runs until cleared below."
             )
+            with gr.Row():
+                refresh_rag_btn = gr.Button("Refresh RAG Stats", variant="secondary")
+                clear_rag_btn = gr.Button("Clear RAG Memory", variant="stop")
             history_box = gr.Markdown(value=format_history_markdown())
 
     status_btn.click(fn=inspect_ollama_status, inputs=[model_input], outputs=[status_banner])
+    refresh_rag_btn.click(
+        fn=refresh_rag_memory_handler,
+        inputs=None,
+        outputs=[history_box, rag_status_banner],
+    )
     clear_rag_btn.click(
         fn=clear_rag_memory_handler,
         inputs=None,
-        outputs=[history_box, progress_banner],
+        outputs=[history_box, rag_status_banner],
     )
     workflow_selector.change(
         fn=switch_workflow,
