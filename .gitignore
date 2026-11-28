@@ -4,3 +4,4 @@
 __pycache__/
 *.pyc
 chroma_rag_memory/
+hf_cache/

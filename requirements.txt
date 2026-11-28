@@ -1,3 +1,8 @@
 gradio
 requests
 chromadb>=0.5.0
+huggingface_hub
+python-dotenv
+transformers
+torch
+accelerate

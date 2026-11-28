@@ -1,31 +1,31 @@
-import atexit
-import json
-import signal
-import sys
+import os
 import threading
 import time
 
 import gradio as gr
-import requests
+import torch
+from dotenv import load_dotenv
+from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 
 from rag_memory import ChromaConversationRAG
 
-OLLAMA_BASE_URL = "http://localhost:11434"
-CHAT_ENDPOINT = f"{OLLAMA_BASE_URL}/api/chat"
-TAGS_ENDPOINT = f"{OLLAMA_BASE_URL}/api/tags"
-PS_ENDPOINT = f"{OLLAMA_BASE_URL}/api/ps"
-DEFAULT_MODEL = "llama3.2:latest"
+load_dotenv()
 
-# Keep model pinned in RAM while app is active; release when app shuts down
-KEEP_ALIVE_ACTIVE = -1
-CONNECT_TIMEOUT = 5
-READ_TIMEOUT = 240
+DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+MODEL_CHOICES = [
+    "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "Qwen/Qwen2.5-1.5B-Instruct",
+]
+
+CACHE_DIR = os.getenv("HF_HOME", "./hf_cache")
 STOP_FOOTER = "\n\n---\n⏹️ *Generation stopped by user. You can edit or join in with a follow-up.*"
 
-_LOADED_MODELS: set[str] = set()
-_CLEANED_UP = False
 _STOP_REQUESTED = threading.Event()
 _RAG_STORE = ChromaConversationRAG()
+_MODEL_LOCK = threading.Lock()
+_LOADED_MODEL_ID: str | None = None
+_LOADED_TOKENIZER = None
+_LOADED_MODEL = None
 
 WORKFLOW_ROLES = {
     "Understand Legacy Java": "You are a senior Java architect analyzing legacy Java code.",
@@ -34,8 +34,8 @@ WORKFLOW_ROLES = {
     "Review PRs": "You are a strict principal engineer reviewing a pull request diff.",
     "Write SQL": "You are a senior database engineer writing accurate PostgreSQL/ANSI SQL queries.",
     "Explain Other Languages": (
-            "You are a senior polyglot software architect analyzing and explaining code written in "
-            "Python, C#, JavaScript/TypeScript, Go, C++, React, Angular, or any other programming language."
+        "You are a senior polyglot software architect analyzing and explaining code written in "
+        "Python, C#, JavaScript/TypeScript, Go, C++, React, Angular, or any other programming language."
     ),
 }
 
@@ -190,6 +190,67 @@ def process_claim(claim_id: str, amount: float, tier: str, cache: dict = {}, rep
 }
 
 
+def _get_hf_token() -> str | None:
+    token = (os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN") or "").strip()
+    return token or None
+
+
+def _get_device_and_dtype() -> tuple[str, torch.dtype]:
+    if torch.cuda.is_available():
+        return "cuda", torch.float16
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps", torch.float16
+    return "cpu", torch.float32
+
+
+def load_local_hf_model(model_name: str):
+    """Download if needed and cache tokenizer + model in memory."""
+    global _LOADED_MODEL_ID, _LOADED_TOKENIZER, _LOADED_MODEL
+    target = (model_name or DEFAULT_MODEL).strip()
+    token = _get_hf_token()
+
+    with _MODEL_LOCK:
+        if _LOADED_MODEL is not None and _LOADED_TOKENIZER is not None and _LOADED_MODEL_ID == target:
+            return _LOADED_TOKENIZER, _LOADED_MODEL
+
+        device, dtype = _get_device_and_dtype()
+        tokenizer = AutoTokenizer.from_pretrained(
+            target,
+            cache_dir=CACHE_DIR,
+            token=token,
+        )
+        if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        model = AutoModelForCausalLM.from_pretrained(
+            target,
+            cache_dir=CACHE_DIR,
+            token=token,
+            torch_dtype=dtype,
+        )
+        model.to(device)
+        model.eval()
+
+        _LOADED_MODEL_ID = target
+        _LOADED_TOKENIZER = tokenizer
+        _LOADED_MODEL = model
+        return tokenizer, model
+
+
+def inspect_model_status(model_name: str) -> str:
+    """Show whether the model is already loaded in memory or cached on disk."""
+    target = (model_name or DEFAULT_MODEL).strip()
+    device, dtype = _get_device_and_dtype()
+    if _LOADED_MODEL is not None and _LOADED_MODEL_ID == target:
+        return (
+            f"🟢 **Loaded in Memory** — `{target}` is ready on `{device}` (`{str(dtype).replace('torch.', '')}`)."
+        )
+    return (
+        f"⚪ **Ready to Download / Load** — `{target}` will download (if not cached) and run on `{device}` "
+        f"when you click **Run AI Assistant**."
+    )
+
+
 def _format_bytes(num_bytes: int) -> str:
     if num_bytes < 1024:
         return f"{num_bytes} B"
@@ -255,172 +316,6 @@ def clear_rag_memory_handler():
     )
 
 
-def fetch_installed_models() -> tuple[bool, list[str], str]:
-    """Return (reachable, installed_model_names_from_tags, error_message)."""
-    try:
-        resp = requests.get(TAGS_ENDPOINT, timeout=CONNECT_TIMEOUT)
-        resp.raise_for_status()
-        models = [m.get("name", "").strip() for m in resp.json().get("models", []) if m.get("name")]
-        return True, models, ""
-    except Exception as exc:
-        return False, [], str(exc)
-
-
-def fetch_running_models() -> tuple[bool, list[dict], str]:
-    """Return (reachable, running_model_dicts_from_ps, error_message)."""
-    try:
-        resp = requests.get(PS_ENDPOINT, timeout=CONNECT_TIMEOUT)
-        resp.raise_for_status()
-        models = resp.json().get("models", [])
-        return True, models, ""
-    except Exception as exc:
-        return False, [], str(exc)
-
-
-def is_model_installed(model_name: str, installed_models: list[str]) -> bool:
-    """Match exact model name or name with default ':latest' tag."""
-    target = (model_name or "").strip().lower()
-    if not target:
-        return False
-    for installed in installed_models:
-        inst_lower = installed.lower()
-        if target == inst_lower or (":" not in target and inst_lower == f"{target}:latest"):
-            return True
-    return False
-
-
-def find_running_model_entry(model_name: str, running_models: list[dict]) -> dict | None:
-    """Return the /api/ps entry if model_name is currently loaded in memory."""
-    target = (model_name or "").strip().lower()
-    if not target:
-        return None
-    for entry in running_models:
-        name = (entry.get("name") or entry.get("model") or "").strip().lower()
-        if target == name or (":" not in target and name == f"{target}:latest"):
-            return entry
-    return None
-
-
-def inspect_ollama_status(model_name: str) -> str:
-    """Check actual live RAM state via /api/ps and disk download state via /api/tags."""
-    target = (model_name or DEFAULT_MODEL).strip()
-    ps_ok, running, ps_err = fetch_running_models()
-    if not ps_ok:
-        return f"🔴 **Ollama Offline** — Could not reach `{OLLAMA_BASE_URL}` (`{ps_err}`)."
-
-    tags_ok, installed, _ = fetch_installed_models()
-    installed_known = is_model_installed(target, installed) if tags_ok else True
-
-    running_entry = find_running_model_entry(target, running)
-    if running_entry:
-        mem_bytes = running_entry.get("size_vram") or running_entry.get("size") or 0
-        mem_gb = mem_bytes / (1024**3) if mem_bytes else 0.0
-        expires_at = str(running_entry.get("expires_at", ""))
-        pin_label = "Pinned (Forever)" if expires_at.startswith("9999") or not expires_at else f"Expires: {expires_at}"
-        mem_label = f"{mem_gb:.2f} GB" if mem_gb else "loaded"
-        return (
-            f"🟢 **Loaded in RAM** — `{target}` is currently active in memory "
-            f"(`{mem_label}` | `{pin_label}`)."
-        )
-
-    all_running_names = [
-        (m.get("name") or m.get("model") or "").strip()
-        for m in running
-        if (m.get("name") or m.get("model"))
-    ]
-    running_summary = ", ".join(f"`{n}`" for n in all_running_names) if all_running_names else "none"
-
-    if not installed_known:
-        available_list = ", ".join(f"`{m}`" for m in installed) if installed else "none"
-        return (
-            f"🟡 **Not Loaded & Not Downloaded** — `{target}` is not in RAM and not downloaded locally. "
-            f"Installed: {available_list}. Active in RAM: {running_summary}."
-        )
-
-    return (
-        f"⚪ **Not Loaded in RAM** — `{target}` is **not** currently loaded in memory "
-        f"(e.g., stopped or not yet loaded). Active in RAM: {running_summary}. "
-        f"Click **Run AI Assistant** to load it."
-    )
-
-
-def warm_up_model(model_name: str = DEFAULT_MODEL, num_ctx: int = 2048) -> str:
-    """Load the model into Ollama RAM and pin it indefinitely until app shutdown."""
-    target = (model_name or DEFAULT_MODEL).strip()
-    reachable, installed, err = fetch_installed_models()
-    if not reachable:
-        msg = f"[Startup] Ollama unreachable at {OLLAMA_BASE_URL}: {err}"
-        print(msg)
-        return msg
-
-    if not is_model_installed(target, installed):
-        msg = (
-            f"[Startup] Model '{target}' is not downloaded yet. "
-            f"Installed models: {', '.join(installed) or 'none'}. "
-            f"Run 'ollama pull {target}' before using it."
-        )
-        print(msg)
-        return msg
-
-    print(f"[Startup] Loading '{target}' into Ollama RAM (pinned until app exits)...")
-    started_at = time.perf_counter()
-    payload = {
-        "model": target,
-        "messages": [{"role": "user", "content": "Reply with READY"}],
-        "stream": False,
-        "keep_alive": KEEP_ALIVE_ACTIVE,
-        "options": {
-            "temperature": 0.0,
-            "num_ctx": int(num_ctx),
-            "num_predict": 4,
-        },
-    }
-    try:
-        resp = requests.post(CHAT_ENDPOINT, json=payload, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
-        resp.raise_for_status()
-        _LOADED_MODELS.add(target)
-        elapsed = time.perf_counter() - started_at
-        status_msg = f"[Startup] Model '{target}' loaded in {elapsed:.1f}s and pinned in RAM."
-        print(status_msg)
-        return status_msg
-    except Exception as exc:
-        err_msg = f"[Startup] Could not pre-load '{target}': {exc}"
-        print(err_msg)
-        return err_msg
-
-
-def unload_models_on_exit():
-    """Release pinned models from RAM when app.py stops."""
-    global _CLEANED_UP
-    if _CLEANED_UP:
-        return
-    _CLEANED_UP = True
-
-    targets = _LOADED_MODELS or {DEFAULT_MODEL}
-    for model_name in targets:
-        try:
-            print(f"[Shutdown] Releasing '{model_name}' from Ollama RAM...")
-            requests.post(
-                CHAT_ENDPOINT,
-                json={"model": model_name, "messages": [], "keep_alive": 0},
-                timeout=10,
-            )
-            print(f"[Shutdown] Released '{model_name}'.")
-        except Exception as exc:
-            print(f"[Shutdown] Could not release '{model_name}': {exc}")
-
-
-def _handle_exit_signal(signum, frame):
-    unload_models_on_exit()
-    sys.exit(0)
-
-
-atexit.register(unload_models_on_exit)
-signal.signal(signal.SIGINT, _handle_exit_signal)
-if hasattr(signal, "SIGTERM"):
-    signal.signal(signal.SIGTERM, _handle_exit_signal)
-
-
 def switch_workflow(workflow_name: str):
     """Load sample input while keeping persisted ChromaDB RAG memory intact."""
     sample_text = SAMPLE_INPUTS.get(workflow_name, "")
@@ -431,7 +326,7 @@ def switch_workflow(workflow_name: str):
     return (
         sample_text,
         reset_output,
-        "Ready — click Check Ollama Status or Run AI Assistant.",
+        "Ready — click Check Model Status or Run AI Assistant.",
         "",
         format_history_markdown(),
     )
@@ -505,6 +400,16 @@ def build_rag_user_prompt(
     return prompt, prompt, 0
 
 
+def _format_chat_prompt(tokenizer, system_instruction: str, user_payload: str) -> str:
+    messages = [
+        {"role": "system", "content": system_instruction},
+        {"role": "user", "content": user_payload},
+    ]
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    return f"System:\n{system_instruction}\n\nUser:\n{user_payload}\n\nAssistant:\n"
+
+
 def execute_workflow(
     workflow_name: str,
     source_input: str,
@@ -512,9 +417,9 @@ def execute_workflow(
     follow_up_text: str,
     model_name: str,
     temperature: float,
-    num_ctx: int,
+    max_new_tokens: int,
 ):
-    """Run standard workflow or independent similarity-based Join In."""
+    """Download/load Hugging Face model locally and stream response with RAG memory."""
     _STOP_REQUESTED.clear()
 
     cleaned_input = (source_input or "").strip()
@@ -526,7 +431,7 @@ def execute_workflow(
 
     if not target_model:
         yield (
-            "⚠️ **Model Required:** Please enter an Ollama model name (for example, `qwen2.5-coder:7b`).",
+            "⚠️ **Model Required:** Please select or enter a Hugging Face model ID (for example, `HuggingFaceTB/SmolLM2-1.7B-Instruct`).",
             "⚠️ **Missing Model Name**",
             current_history_md,
         )
@@ -536,27 +441,6 @@ def execute_workflow(
         yield (
             "⚠️ **Input Required:** Please paste code, a PR diff, or a SQL schema and question before running.",
             "⚠️ **Waiting for Input**",
-            current_history_md,
-        )
-        return
-
-    reachable, installed, conn_err = fetch_installed_models()
-    if not reachable:
-        yield (
-            f"❌ **Ollama Offline:** Unable to reach Ollama at `{OLLAMA_BASE_URL}` (`{conn_err}`).\n\n"
-            "Start Ollama (`ollama serve`) and try again.",
-            "❌ **Failed — Ollama Unreachable**",
-            current_history_md,
-        )
-        return
-
-    if not is_model_installed(target_model, installed):
-        available_str = ", ".join(f"`{m}`" for m in installed) if installed else "none"
-        yield (
-            f"⚠️ **Model Not Downloaded:** `{target_model}` is not available locally yet.\n\n"
-            f"- **Currently downloaded models:** {available_str}\n"
-            f"- **To download it:** Run `ollama pull {target_model}` in your terminal, then click **Check Ollama Status** or run again.",
-            f"⚠️ **Not Downloaded: `{target_model}`**",
             current_history_md,
         )
         return
@@ -573,117 +457,66 @@ def execute_workflow(
         workflow_name=workflow_name,
     )
 
-    if is_join_in:
-        status_detail = (
-            f"**Join In (Similarity RAG):** `{match_count}` similar match(es) found\n\n"
-        )
-    else:
-        status_detail = (
-            f"**Focus / Constraint:** {constraint_note}\n\n" if constraint_note else ""
-        )
+    status_detail = (
+        f"**Join In (Similarity RAG):** `{match_count}` similar match(es) found\n\n"
+        if is_join_in
+        else (f"**Focus / Constraint:** {constraint_note}\n\n" if constraint_note else "")
+    )
 
     yield (
-        f"⏳ **Running `{workflow_name}` using `{target_model}`...**\n\n"
+        f"⏳ **Loading/downloading `{target_model}` for `{workflow_name}`...**\n\n"
         + status_detail
-        + "Waiting for the first token from Ollama...",
-        f"⏳ **Streaming `{target_model}`...**",
+        + "First run downloads model weights and may take a moment.",
+        f"⏳ **Preparing `{target_model}`...**",
         current_history_md,
     )
 
-    request_body = {
-        "model": target_model,
-        "messages": [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_payload},
-        ],
-        "stream": True,
-        "keep_alive": KEEP_ALIVE_ACTIVE,
-        "options": {
-            "temperature": float(temperature),
-            "num_ctx": int(num_ctx),
-        },
-    }
-
     start_time = time.perf_counter()
     streamed_text = ""
-    resp = None
 
     try:
-        resp = requests.post(
-            CHAT_ENDPOINT,
-            json=request_body,
-            stream=True,
-            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+        tokenizer, model = load_local_hf_model(target_model)
+        prompt_str = _format_chat_prompt(tokenizer, system_instruction, user_payload)
+        inputs = tokenizer(prompt_str, return_tensors="pt").to(model.device)
+
+        streamer = TextIteratorStreamer(
+            tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
         )
-        if resp.status_code == 404:
-            yield (
-                f"⚠️ **Model Not Downloaded:** `{target_model}` was not found by Ollama.\n\n"
-                f"Run `ollama pull {target_model}` in a terminal and try again.",
-                f"⚠️ **Not Downloaded: `{target_model}`**",
-                current_history_md,
-            )
-            return
 
-        resp.raise_for_status()
-        _LOADED_MODELS.add(target_model)
+        temp_val = float(temperature)
+        gen_kwargs = {
+            **inputs,
+            "streamer": streamer,
+            "max_new_tokens": int(max_new_tokens),
+            "do_sample": temp_val > 0.0,
+            "pad_token_id": tokenizer.pad_token_id,
+            "eos_token_id": tokenizer.eos_token_id,
+        }
+        if temp_val > 0.0:
+            gen_kwargs["temperature"] = temp_val
 
-        for raw_line in resp.iter_lines(decode_unicode=True):
+        worker = threading.Thread(target=model.generate, kwargs=gen_kwargs, daemon=True)
+        worker.start()
+
+        for token_piece in streamer:
             if _STOP_REQUESTED.is_set():
                 return
-            if not raw_line:
-                continue
-            chunk = json.loads(raw_line)
-            if "error" in chunk:
-                yield (
-                    f"❌ **Ollama Error:** {chunk['error']}",
-                    "❌ **Failed**",
-                    current_history_md,
-                )
-                return
-
-            delta = chunk.get("message", {}).get("content", "")
-            streamed_text += delta
+            streamed_text += token_piece
             elapsed_sec = time.perf_counter() - start_time
-
-            if chunk.get("done"):
-                done_reason = chunk.get("done_reason", "stop")
-                token_count = chunk.get("eval_count", 0)
-                eval_duration_ns = chunk.get("eval_duration", 0)
-                tokens_per_sec = (
-                    (token_count / (eval_duration_ns / 1e9)) if eval_duration_ns else 0.0
-                )
-                body_text = (
-                    streamed_text.strip()
-                    or "⚠️ The model returned an empty response. Try adjusting the prompt or temperature."
-                )
-                if streamed_text.strip():
-                    _RAG_STORE.add_interaction(
-                        workflow_name=workflow_name,
-                        user_prompt=memory_prompt_label,
-                        assistant_response=body_text,
-                        model_name=target_model,
-                    )
-
-                completion_footer = (
-                    f"\n\n---\n✅ **Response Complete** — Finish reason: `{done_reason}` | "
-                    f"`{token_count}` tokens in `{elapsed_sec:.2f}s` (`{tokens_per_sec:.1f} tok/s`) | "
-                    f"ChromaDB turns: `{_RAG_STORE.count()}` (see **RAG Memory & Turn Info** tab)."
-                )
-                metrics_summary = (
-                    f"✅ **DONE ({done_reason})** | Model: `{target_model}` (Pinned in RAM) | "
-                    f"Time: `{elapsed_sec:.2f}s` | Tokens: `{token_count}` ({tokens_per_sec:.1f} tok/s)"
-                )
-                yield body_text + completion_footer, metrics_summary, format_history_markdown()
-                return
-
             yield (
-                streamed_text or "⏳ **Receiving first tokens...**",
+                streamed_text or "⏳ **Generating tokens...**",
                 f"⏳ **Streaming `{target_model}`...** ({elapsed_sec:.1f}s elapsed)",
                 current_history_md,
             )
 
+        worker.join()
         elapsed_sec = time.perf_counter() - start_time
-        body_text = streamed_text.strip() or "⚠️ Stream ended with no content."
+        body_text = (
+            streamed_text.strip()
+            or "⚠️ The model returned an empty response. Try adjusting the prompt or temperature."
+        )
         if streamed_text.strip():
             _RAG_STORE.add_interaction(
                 workflow_name=workflow_name,
@@ -691,27 +524,16 @@ def execute_workflow(
                 assistant_response=body_text,
                 model_name=target_model,
             )
-        yield (
-            body_text + f"\n\n---\n✅ **Response Complete** — `{elapsed_sec:.2f}s`.",
-            f"✅ **DONE** | Model: `{target_model}` | Time: `{elapsed_sec:.2f}s`",
-            format_history_markdown(),
-        )
 
-    except requests.ConnectionError:
-        yield (
-            f"❌ **Connection Error:** Unable to reach Ollama at `{OLLAMA_BASE_URL}`.\n\n"
-            "Make sure Ollama is running (`ollama serve`) and try again.",
-            "❌ **Failed — Ollama Unreachable**",
-            current_history_md,
+        completion_footer = (
+            f"\n\n---\n✅ **Response Complete** — Elapsed: `{elapsed_sec:.2f}s` | "
+            f"ChromaDB turns: `{_RAG_STORE.count()}` (see **RAG Memory & Turn Info** tab)."
         )
-    except requests.Timeout:
-        yield (
-            (streamed_text + "\n\n" if streamed_text else "")
-            + "❌ **Request Timed Out:** Waiting for model output exceeded the timeout limit.\n\n"
-            "Try lowering **Context Window (`num_ctx`)** or using a shorter input.",
-            "❌ **Failed — Timeout**",
-            current_history_md,
+        metrics_summary = (
+            f"✅ **DONE** | Model: `{target_model}` | Time: `{elapsed_sec:.2f}s`"
         )
+        yield body_text + completion_footer, metrics_summary, format_history_markdown()
+
     except GeneratorExit:
         raise
     except Exception as exc:
@@ -721,32 +543,32 @@ def execute_workflow(
             "❌ **Failed**",
             current_history_md,
         )
-    finally:
-        if resp is not None:
-            try:
-                resp.close()
-            except Exception:
-                pass
 
 
-with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
+with gr.Blocks(title="AI in Everyday Engineering — Hugging Face Local Weights + RAG") as demo:
     empty_follow_up = gr.State(value="")
     empty_constraint = gr.State(value="")
 
-    gr.Markdown("## AI in Everyday Engineering — Local POC (Ollama + Gradio + ChromaDB RAG)")
+    gr.Markdown("## AI in Everyday Engineering — Local HF Model + Gradio + ChromaDB RAG")
     gr.Markdown(
         "Select a workflow below to test **Legacy Java comprehension**, **JUnit 5 test generation**, "
         "**Java refactoring**, **PR code review**, **SQL query generation**, or **explaining code in other languages** "
-        "with ChromaDB retrieval memory."
+        "using downloaded Hugging Face models with ChromaDB retrieval memory."
     )
 
     with gr.Row():
-        model_input = gr.Textbox(label="Ollama Model", value=DEFAULT_MODEL, scale=2)
+        model_input = gr.Dropdown(
+            choices=MODEL_CHOICES,
+            value=DEFAULT_MODEL,
+            allow_custom_value=True,
+            label="Hugging Face Model ID",
+            scale=2,
+        )
         temp_control = gr.Slider(0.0, 1.0, value=0.1, step=0.05, label="Temperature", scale=1)
-        ctx_control = gr.Slider(1024, 4096, value=2048, step=512, label="Context Window (num_ctx)", scale=1)
-        status_btn = gr.Button("Check Ollama Status", scale=1)
+        max_tokens_control = gr.Slider(128, 1536, value=768, step=64, label="Max New Tokens", scale=1)
+        status_btn = gr.Button("Check Model Status", scale=1)
 
-    status_banner = gr.Markdown(value=inspect_ollama_status(DEFAULT_MODEL))
+    status_banner = gr.Markdown(value=inspect_model_status(DEFAULT_MODEL))
 
     with gr.Tabs():
         with gr.Tab("Engineering Assistant"):
@@ -784,7 +606,7 @@ with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
 
                 with gr.Column(scale=1):
                     progress_banner = gr.Markdown(
-                        value="Ready — click Check Ollama Status or Run AI Assistant."
+                        value="Ready — click Check Model Status or Run AI Assistant."
                     )
                     result_box = gr.Markdown(
                         value="Select a workflow, review or edit the sample input, and click **Run AI Assistant**."
@@ -799,7 +621,7 @@ with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
                 clear_rag_btn = gr.Button("Clear RAG Memory", variant="stop")
             history_box = gr.Markdown(value=format_history_markdown())
 
-    status_btn.click(fn=inspect_ollama_status, inputs=[model_input], outputs=[status_banner])
+    status_btn.click(fn=inspect_model_status, inputs=[model_input], outputs=[status_banner])
     refresh_rag_btn.click(
         fn=refresh_rag_memory_handler,
         inputs=None,
@@ -821,46 +643,36 @@ with gr.Blocks(title="AI in Everyday Engineering — Local POC") as demo:
         outputs=[code_input, result_box, progress_banner, join_input, history_box],
     )
 
-    run_event = run_btn.click(
-        fn=execute_workflow,
-        inputs=[
-            workflow_selector,
-            code_input,
-            focus_input,
-            empty_follow_up,
-            model_input,
-            temp_control,
-            ctx_control,
-        ],
-        outputs=[result_box, progress_banner, history_box],
-    )
+    run_inputs = [
+        workflow_selector,
+        code_input,
+        focus_input,
+        empty_follow_up,
+        model_input,
+        temp_control,
+        max_tokens_control,
+    ]
+    run_outputs = [result_box, progress_banner, history_box]
 
-    join_event = join_btn.click(
-        fn=execute_workflow,
-        inputs=[
-            workflow_selector,
-            code_input,
-            empty_constraint,
-            join_input,
-            model_input,
-            temp_control,
-            ctx_control,
-        ],
-        outputs=[result_box, progress_banner, history_box],
-        cancels=[run_event],
-    )
-
+    run_btn.click(fn=execute_workflow, inputs=run_inputs, outputs=run_outputs)
     stop_btn.click(
         fn=on_stop_clicked,
         inputs=[result_box],
         outputs=[result_box, progress_banner],
-        cancels=[run_event, join_event],
         queue=False,
     )
 
+    join_inputs = [
+        workflow_selector,
+        code_input,
+        empty_constraint,
+        join_input,
+        model_input,
+        temp_control,
+        max_tokens_control,
+    ]
+    join_btn.click(fn=execute_workflow, inputs=join_inputs, outputs=run_outputs)
+
 if __name__ == "__main__":
-    warm_up_model(DEFAULT_MODEL, num_ctx=2048)
-    try:
-        demo.queue().launch(server_name="127.0.0.1", server_port=7860, show_error=True)
-    finally:
-        unload_models_on_exit()
+    demo.queue()
+    demo.launch()
