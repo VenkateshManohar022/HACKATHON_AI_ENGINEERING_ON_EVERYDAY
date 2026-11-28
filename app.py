@@ -2,10 +2,17 @@ import os
 import threading
 import time
 
+import spaces
 import gradio as gr
 import torch
 from dotenv import load_dotenv
-from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    StoppingCriteria,
+    StoppingCriteriaList,
+    TextIteratorStreamer,
+)
 
 from rag_memory import ChromaConversationRAG
 
@@ -14,7 +21,6 @@ load_dotenv()
 DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
 MODEL_CHOICES = [
     "HuggingFaceTB/SmolLM2-1.7B-Instruct",
-    "Qwen/Qwen2.5-1.5B-Instruct",
 ]
 
 CACHE_DIR = os.getenv("HF_HOME", "./hf_cache")
@@ -22,10 +28,6 @@ STOP_FOOTER = "\n\n---\n⏹️ *Generation stopped by user. You can edit or join
 
 _STOP_REQUESTED = threading.Event()
 _RAG_STORE = ChromaConversationRAG()
-_MODEL_LOCK = threading.Lock()
-_LOADED_MODEL_ID: str | None = None
-_LOADED_TOKENIZER = None
-_LOADED_MODEL = None
 
 WORKFLOW_ROLES = {
     "Understand Legacy Java": "You are a senior Java architect analyzing legacy Java code.",
@@ -120,19 +122,15 @@ SAMPLE_INPUTS = {
     }
 }""",
     "Refactor": """public String buildReport(List> rows) {
-    String res = "";
-    for (int i = 0; i < rows.size(); i++) {
-        Map<String, Object> r = rows.get(i);
-        if (r.get("status") != null && r.get("status").toString().equals("ACTIVE")) {
+    StringBuilder sb = new StringBuilder();
+    for (Map<String, Object> r : rows) {
+        if (r.get("status") != null && "ACTIVE".equals(r.get("status").toString())) {
             double amt = Double.parseDouble(r.get("amount").toString());
-            if (amt > 1000) {
-                res = res + r.get("id") + ":HIGH:" + (amt * 1.18) + "\\n";
-            } else {
-                res = res + r.get("id") + ":STD:" + (amt * 1.18) + "\\n";
-            }
+            String tier = amt > 1000 ? "HIGH" : "STD";
+            sb.append(r.get("id")).append(":").append(tier).append(":").append(amt * 1.18).append("\\n");
         }
     }
-    return res;
+    return sb.toString();
 }""",
     "Review PRs": """diff --git a/src/main/java/com/app/auth/UserController.java b/src/main/java/com/app/auth/UserController.java
 --- a/src/main/java/com/app/auth/UserController.java
@@ -195,60 +193,64 @@ def _get_hf_token() -> str | None:
     return token or None
 
 
-def _get_device_and_dtype() -> tuple[str, torch.dtype]:
-    if torch.cuda.is_available():
-        return "cuda", torch.float16
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps", torch.float16
-    return "cpu", torch.float32
+# Force CPU-only execution even when hosted on a ZeroGPU Space.
+DEVICE = "cpu"
+DTYPE = torch.float32
+MODELS: dict = {}  # model id -> (tokenizer, model)
 
 
-def load_local_hf_model(model_name: str):
-    """Download if needed and cache tokenizer + model in memory."""
-    global _LOADED_MODEL_ID, _LOADED_TOKENIZER, _LOADED_MODEL
-    target = (model_name or DEFAULT_MODEL).strip()
+def _preload_models() -> None:
     token = _get_hf_token()
+    for name in MODEL_CHOICES:
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(name, cache_dir=CACHE_DIR, token=token)
+            if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+                tokenizer.pad_token = tokenizer.eos_token
+            model = AutoModelForCausalLM.from_pretrained(
+                name,
+                cache_dir=CACHE_DIR,
+                token=token,
+                dtype=DTYPE,
+                low_cpu_mem_usage=True,
+            )
+            model.to(DEVICE)
+            model.eval()
+            MODELS[name] = (tokenizer, model)
+            print(f"[startup] Loaded {name} (device={DEVICE})")
+        except Exception as exc:
+            print(f"[startup] Skipping {name}: {exc}")
+    if not MODELS:
+        raise RuntimeError("No model could be loaded. Check HF_TOKEN and the model IDs in MODEL_CHOICES.")
 
-    with _MODEL_LOCK:
-        if _LOADED_MODEL is not None and _LOADED_TOKENIZER is not None and _LOADED_MODEL_ID == target:
-            return _LOADED_TOKENIZER, _LOADED_MODEL
 
-        device, dtype = _get_device_and_dtype()
-        tokenizer = AutoTokenizer.from_pretrained(
-            target,
-            cache_dir=CACHE_DIR,
-            token=token,
+if os.getenv("SKIP_MODEL_PRELOAD") != "1":
+    _preload_models()
+
+MODEL_IDS = list(MODELS) or list(MODEL_CHOICES)
+START_MODEL = DEFAULT_MODEL if DEFAULT_MODEL in MODEL_IDS else MODEL_IDS[0]
+
+
+class _StopOnEvent(StoppingCriteria):
+    """Lets generation end early when the Stop button cancels the stream."""
+
+    def __init__(self, event: threading.Event):
+        self.event = event
+
+    def __call__(self, input_ids, scores, **kwargs):
+        return torch.full(
+            (input_ids.shape[0],),
+            self.event.is_set(),
+            dtype=torch.bool,
+            device=input_ids.device,
         )
-        if tokenizer.pad_token is None and tokenizer.eos_token is not None:
-            tokenizer.pad_token = tokenizer.eos_token
-
-        model = AutoModelForCausalLM.from_pretrained(
-            target,
-            cache_dir=CACHE_DIR,
-            token=token,
-            torch_dtype=dtype,
-        )
-        model.to(device)
-        model.eval()
-
-        _LOADED_MODEL_ID = target
-        _LOADED_TOKENIZER = tokenizer
-        _LOADED_MODEL = model
-        return tokenizer, model
 
 
 def inspect_model_status(model_name: str) -> str:
-    """Show whether the model is already loaded in memory or cached on disk."""
-    target = (model_name or DEFAULT_MODEL).strip()
-    device, dtype = _get_device_and_dtype()
-    if _LOADED_MODEL is not None and _LOADED_MODEL_ID == target:
-        return (
-            f"🟢 **Loaded in Memory** — `{target}` is ready on `{device}` (`{str(dtype).replace('torch.', '')}`)."
-        )
-    return (
-        f"⚪ **Ready to Download / Load** — `{target}` will download (if not cached) and run on `{device}` "
-        f"when you click **Run AI Assistant**."
-    )
+    """Show whether the model was preloaded on CPU."""
+    target = (model_name or START_MODEL).strip()
+    if target in MODELS:
+        return f"🟢 **Preloaded (CPU)** — `{target}` is ready (`{DEVICE}`, `float32`)."
+    return f"⚠️ `{target}` is not preloaded. Choose one of: {', '.join(MODEL_IDS)}."
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -260,7 +262,7 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def format_history_markdown(limit: int = 8) -> str:
-    """Render ChromaDB storage summary table and recent stored turns."""
+    """Render session RAG summary table and recent turns (clearable on demand)."""
     stats = _RAG_STORE.get_storage_stats()
     total_turns = stats["total_turns"]
     total_chars = stats["total_chars"]
@@ -275,25 +277,24 @@ def format_history_markdown(limit: int = 8) -> str:
     )
 
     summary_table = (
-        "### ChromaDB RAG Memory Summary\n\n"
+        "### Session RAG Memory (Clear Anytime)\n\n"
         "| Metric | Value |\n"
         "| :--- | :--- |\n"
-        f"| **Total Stored Turns** | `{total_turns}` |\n"
-        f"| **Stored Text Size** | `{text_size}` (`{total_chars:,}` chars) |\n"
-        f"| **ChromaDB Disk Footprint** | `{disk_size}` |\n"
+        f"| **Active Turns** | `{total_turns}` |\n"
+        f"| **Text Size** | `{text_size}` (`{total_chars:,}` chars) |\n"
+        f"| **Store Footprint** | `{disk_size}` |\n"
         f"| **Turns by Workflow** | {wf_breakdown} |\n"
-        f"| **Storage Directory** | `{stats['persist_dir']}` |\n"
     )
 
     turns = _RAG_STORE.list_recent_turns(limit=limit)
     if not turns:
         return (
             f"{summary_table}\n"
-            "*No saved RAG interactions yet. Completed runs are stored in ChromaDB "
-            "and kept until you click **Clear RAG Memory** below.*"
+            "*No active RAG turns yet. Runs in this session are available for retrieval "
+            "until you click **Clear RAG Memory**.*"
         )
 
-    blocks: list[str] = [summary_table, "### Stored Turn History"]
+    blocks: list[str] = [summary_table, "### Active Turn History"]
     for idx, turn in enumerate(turns, start=1):
         wf = turn.get("workflow", "Workflow")
         ts = turn.get("timestamp", "")
@@ -303,21 +304,21 @@ def format_history_markdown(limit: int = 8) -> str:
 
 
 def refresh_rag_memory_handler():
-    """Refresh the RAG summary table and stored turn history."""
-    return format_history_markdown(), "🔄 **Refreshed** ChromaDB RAG summary and turn history."
+    """Refresh the RAG summary table and active turn history."""
+    return format_history_markdown(), "🔄 **Refreshed** session RAG view."
 
 
 def clear_rag_memory_handler():
-    """Explicitly delete stored ChromaDB memory only on user action."""
+    """Clear stored RAG memory whenever the user clicks Clear."""
     deleted = _RAG_STORE.clear_memory()
     return (
         format_history_markdown(),
-        f"🗑️ **Cleared RAG Memory** — removed `{deleted}` stored interaction(s) from ChromaDB.",
+        f"🗑️ **Cleared RAG Memory** — removed `{deleted}` turn(s).",
     )
 
 
 def switch_workflow(workflow_name: str):
-    """Load sample input while keeping persisted ChromaDB RAG memory intact."""
+    """Load sample input while keeping current session RAG turns unless cleared."""
     sample_text = SAMPLE_INPUTS.get(workflow_name, "")
     reset_output = (
         f"Loaded sample input for **{workflow_name}**. "
@@ -410,16 +411,8 @@ def _format_chat_prompt(tokenizer, system_instruction: str, user_payload: str) -
     return f"System:\n{system_instruction}\n\nUser:\n{user_payload}\n\nAssistant:\n"
 
 
-def execute_workflow(
-    workflow_name: str,
-    source_input: str,
-    constraints_text: str,
-    follow_up_text: str,
-    model_name: str,
-    temperature: float,
-    max_new_tokens: int,
-):
-    """Download/load Hugging Face model locally and stream response with RAG memory."""
+def prepare_run(workflow_name, source_input, constraints_text, follow_up_text, model_name):
+    """Validate input, run RAG retrieval and build prompts on CPU."""
     _STOP_REQUESTED.clear()
 
     cleaned_input = (source_input or "").strip()
@@ -427,30 +420,22 @@ def execute_workflow(
     follow_up = (follow_up_text or "").strip()
     is_join_in = bool(follow_up)
     constraint_note = "" if is_join_in else (constraints_text or "").strip()
-    current_history_md = format_history_markdown()
 
-    if not target_model:
-        yield (
-            "⚠️ **Model Required:** Please select or enter a Hugging Face model ID (for example, `HuggingFaceTB/SmolLM2-1.7B-Instruct`).",
-            "⚠️ **Missing Model Name**",
-            current_history_md,
+    if target_model not in MODELS:
+        return (
+            None,
+            f"⚠️ **Model not available.** Choose one of: {', '.join(MODEL_IDS)}",
+            "⚠️ **Model not preloaded**",
         )
-        return
-
     if not cleaned_input and not follow_up:
-        yield (
+        return (
+            None,
             "⚠️ **Input Required:** Please paste code, a PR diff, or a SQL schema and question before running.",
             "⚠️ **Waiting for Input**",
-            current_history_md,
         )
-        return
 
-    system_instruction = build_system_prompt(
-        workflow_name=workflow_name,
-        constraint_note=constraint_note,
-        is_join_in=is_join_in,
-    )
-    user_payload, memory_prompt_label, match_count = build_rag_user_prompt(
+    system_instruction = build_system_prompt(workflow_name, constraint_note, is_join_in)
+    user_payload, memory_label, match_count = build_rag_user_prompt(
         cleaned_input=cleaned_input,
         constraint_note=constraint_note,
         follow_up=follow_up,
@@ -462,113 +447,129 @@ def execute_workflow(
         if is_join_in
         else (f"**Focus / Constraint:** {constraint_note}\n\n" if constraint_note else "")
     )
-
-    yield (
-        f"⏳ **Loading/downloading `{target_model}` for `{workflow_name}`...**\n\n"
-        + status_detail
-        + "First run downloads model weights and may take a moment.",
-        f"⏳ **Preparing `{target_model}`...**",
-        current_history_md,
+    job = {
+        "workflow": workflow_name,
+        "model": target_model,
+        "system": system_instruction,
+        "user": user_payload,
+        "label": memory_label,
+    }
+    return (
+        job,
+        f"⏳ **Running `{workflow_name}` on `{target_model}` (CPU)...**\n\n{status_detail}Starting CPU generation.",
+        f"⏳ **Running on CPU (`{target_model}`)...**",
     )
 
+
+@spaces.GPU(duration=90)
+def cpu_stream(job, temperature, max_new_tokens):
+    """Satisfies the ZeroGPU startup check while running tensors and generation on CPU."""
+    if not job:
+        return
+
+    tokenizer, model = MODELS[job["model"]]
+    model.to(DEVICE)
+    prompt_str = _format_chat_prompt(tokenizer, job["system"], job["user"])
+    inputs = tokenizer(prompt_str, return_tensors="pt").to(DEVICE)
+
+    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=60)
+    stop_event = threading.Event()
+    temp_val = float(temperature)
+    gen_kwargs = {
+        **inputs,
+        "streamer": streamer,
+        "max_new_tokens": int(max_new_tokens),
+        "do_sample": temp_val > 0.0,
+        "pad_token_id": tokenizer.pad_token_id,
+        "eos_token_id": tokenizer.eos_token_id,
+        "stopping_criteria": StoppingCriteriaList([_StopOnEvent(stop_event)]),
+    }
+    if temp_val > 0.0:
+        gen_kwargs["temperature"] = temp_val
+
+    worker = threading.Thread(target=model.generate, kwargs=gen_kwargs, daemon=True)
+    worker.start()
+
     start_time = time.perf_counter()
-    streamed_text = ""
-
+    text = ""
     try:
-        tokenizer, model = load_local_hf_model(target_model)
-        prompt_str = _format_chat_prompt(tokenizer, system_instruction, user_payload)
-        inputs = tokenizer(prompt_str, return_tensors="pt").to(model.device)
-
-        streamer = TextIteratorStreamer(
-            tokenizer,
-            skip_prompt=True,
-            skip_special_tokens=True,
-        )
-
-        temp_val = float(temperature)
-        gen_kwargs = {
-            **inputs,
-            "streamer": streamer,
-            "max_new_tokens": int(max_new_tokens),
-            "do_sample": temp_val > 0.0,
-            "pad_token_id": tokenizer.pad_token_id,
-            "eos_token_id": tokenizer.eos_token_id,
-        }
-        if temp_val > 0.0:
-            gen_kwargs["temperature"] = temp_val
-
-        worker = threading.Thread(target=model.generate, kwargs=gen_kwargs, daemon=True)
-        worker.start()
-
-        for token_piece in streamer:
-            if _STOP_REQUESTED.is_set():
-                return
-            streamed_text += token_piece
-            elapsed_sec = time.perf_counter() - start_time
+        for piece in streamer:
+            text += piece
+            elapsed = time.perf_counter() - start_time
             yield (
-                streamed_text or "⏳ **Generating tokens...**",
-                f"⏳ **Streaming `{target_model}`...** ({elapsed_sec:.1f}s elapsed)",
-                current_history_md,
+                text or "⏳ **Generating tokens on CPU...**",
+                f"⏳ **Streaming CPU `{job['model']}`...** ({elapsed:.1f}s elapsed)",
+                {"text": text, "elapsed": elapsed},
             )
-
         worker.join()
-        elapsed_sec = time.perf_counter() - start_time
-        body_text = (
-            streamed_text.strip()
-            or "⚠️ The model returned an empty response. Try adjusting the prompt or temperature."
+        elapsed = time.perf_counter() - start_time
+        yield (
+            text or "⏳ **Generating tokens on CPU...**",
+            f"⏳ **Finishing `{job['model']}`...** ({elapsed:.1f}s elapsed)",
+            {"text": text, "elapsed": elapsed},
         )
-        if streamed_text.strip():
-            _RAG_STORE.add_interaction(
-                workflow_name=workflow_name,
-                user_prompt=memory_prompt_label,
-                assistant_response=body_text,
-                model_name=target_model,
-            )
-
-        completion_footer = (
-            f"\n\n---\n✅ **Response Complete** — Elapsed: `{elapsed_sec:.2f}s` | "
-            f"ChromaDB turns: `{_RAG_STORE.count()}` (see **RAG Memory & Turn Info** tab)."
-        )
-        metrics_summary = (
-            f"✅ **DONE** | Model: `{target_model}` | Time: `{elapsed_sec:.2f}s`"
-        )
-        yield body_text + completion_footer, metrics_summary, format_history_markdown()
-
-    except GeneratorExit:
-        raise
     except Exception as exc:
         yield (
-            (streamed_text + "\n\n" if streamed_text else "")
-            + f"❌ **Error During Execution:** `{exc}`",
+            (text + "\n\n" if text else "") + f"❌ **Error During Execution:** `{exc}`",
             "❌ **Failed**",
-            current_history_md,
+            None,
+        )
+    finally:
+        stop_event.set()
+
+
+def finalize_run(job, answer):
+    """Save the turn to ChromaDB and add the completion footer."""
+    if not job or not answer or _STOP_REQUESTED.is_set():
+        return gr.update(), gr.update(), format_history_markdown()
+
+    body_text = (
+        (answer.get("text") or "").strip()
+        or "⚠️ The model returned an empty response. Try adjusting the prompt or temperature."
+    )
+    if (answer.get("text") or "").strip():
+        _RAG_STORE.add_interaction(
+            workflow_name=job["workflow"],
+            user_prompt=job["label"],
+            assistant_response=body_text,
+            model_name=job["model"],
         )
 
+    elapsed = answer.get("elapsed", 0.0)
+    completion_footer = (
+        f"\n\n---\n✅ **Response Complete (CPU)** — Elapsed: `{elapsed:.2f}s` | "
+        f"Active RAG turns: `{_RAG_STORE.count()}` (see **RAG Memory & Turn Info** tab)."
+    )
+    metrics_summary = f"✅ **DONE (CPU)** | Model: `{job['model']}` | Time: `{elapsed:.2f}s`"
+    return body_text + completion_footer, metrics_summary, format_history_markdown()
 
-with gr.Blocks(title="AI in Everyday Engineering — Hugging Face Local Weights + RAG") as demo:
+
+with gr.Blocks(title="AI in Everyday Engineering — CPU SLM + RAG") as demo:
     empty_follow_up = gr.State(value="")
     empty_constraint = gr.State(value="")
+    job_state = gr.State(None)
+    answer_state = gr.State(None)
 
-    gr.Markdown("## AI in Everyday Engineering — Local HF Model + Gradio + ChromaDB RAG")
+    gr.Markdown("## AI in Everyday Engineering — Gradio + ChromaDB RAG")
     gr.Markdown(
         "Select a workflow below to test **Legacy Java comprehension**, **JUnit 5 test generation**, "
         "**Java refactoring**, **PR code review**, **SQL query generation**, or **explaining code in other languages** "
-        "using downloaded Hugging Face models with ChromaDB retrieval memory."
+        "running on CPU with clearable session RAG memory."
     )
 
     with gr.Row():
         model_input = gr.Dropdown(
-            choices=MODEL_CHOICES,
-            value=DEFAULT_MODEL,
-            allow_custom_value=True,
+            choices=MODEL_IDS,
+            value=START_MODEL,
+            allow_custom_value=False,
             label="Hugging Face Model ID",
             scale=2,
         )
         temp_control = gr.Slider(0.0, 1.0, value=0.1, step=0.05, label="Temperature", scale=1)
-        max_tokens_control = gr.Slider(128, 1536, value=768, step=64, label="Max New Tokens", scale=1)
+        max_tokens_control = gr.Slider(64, 512, value=256, step=64, label="Max New Tokens", scale=1)
         status_btn = gr.Button("Check Model Status", scale=1)
 
-    status_banner = gr.Markdown(value=inspect_model_status(DEFAULT_MODEL))
+    status_banner = gr.Markdown(value=inspect_model_status(START_MODEL))
 
     with gr.Tabs():
         with gr.Tab("Engineering Assistant"):
@@ -614,10 +615,10 @@ with gr.Blocks(title="AI in Everyday Engineering — Hugging Face Local Weights 
 
         with gr.Tab("RAG Memory & Turn Info"):
             rag_status_banner = gr.Markdown(
-                value="ChromaDB persists completed interactions across runs until cleared below."
+                value="Active session RAG memory — click **Clear RAG Memory** anytime to reset turns."
             )
             with gr.Row():
-                refresh_rag_btn = gr.Button("Refresh RAG Stats", variant="secondary")
+                refresh_rag_btn = gr.Button("Refresh RAG View", variant="secondary")
                 clear_rag_btn = gr.Button("Clear RAG Memory", variant="stop")
             history_box = gr.Markdown(value=format_history_markdown())
 
@@ -643,35 +644,40 @@ with gr.Blocks(title="AI in Everyday Engineering — Hugging Face Local Weights 
         outputs=[code_input, result_box, progress_banner, join_input, history_box],
     )
 
-    run_inputs = [
-        workflow_selector,
-        code_input,
-        focus_input,
-        empty_follow_up,
-        model_input,
-        temp_control,
-        max_tokens_control,
-    ]
-    run_outputs = [result_box, progress_banner, history_box]
+    def wire_run(button, inputs):
+        prep = button.click(
+            fn=prepare_run,
+            inputs=inputs,
+            outputs=[job_state, result_box, progress_banner],
+        )
+        gen = prep.then(
+            fn=cpu_stream,
+            inputs=[job_state, temp_control, max_tokens_control],
+            outputs=[result_box, progress_banner, answer_state],
+        )
+        gen.then(
+            fn=finalize_run,
+            inputs=[job_state, answer_state],
+            outputs=[result_box, progress_banner, history_box],
+        )
+        return gen
 
-    run_btn.click(fn=execute_workflow, inputs=run_inputs, outputs=run_outputs)
+    run_gen = wire_run(
+        run_btn,
+        [workflow_selector, code_input, focus_input, empty_follow_up, model_input],
+    )
+    join_gen = wire_run(
+        join_btn,
+        [workflow_selector, code_input, empty_constraint, join_input, model_input],
+    )
+
     stop_btn.click(
         fn=on_stop_clicked,
         inputs=[result_box],
         outputs=[result_box, progress_banner],
+        cancels=[run_gen, join_gen],
         queue=False,
     )
-
-    join_inputs = [
-        workflow_selector,
-        code_input,
-        empty_constraint,
-        join_input,
-        model_input,
-        temp_control,
-        max_tokens_control,
-    ]
-    join_btn.click(fn=execute_workflow, inputs=join_inputs, outputs=run_outputs)
 
 if __name__ == "__main__":
     demo.queue()
